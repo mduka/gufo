@@ -3,7 +3,8 @@
 //! and the inverse takes it in that order, which is all a convolution needs,
 //! so neither transform reorders. Radix-4 stages, with one radix-2 stage when
 //! log2(n) is odd, work on fixed blocks of four lanes, which the compiler
-//! turns into packed SIMD instructions without `unsafe` code.
+//! turns into packed SIMD instructions. The transforms are compiled for AVX2,
+//! so code without it calls them only after checking the CPU.
 
 use std::f64::consts::PI;
 
@@ -101,6 +102,7 @@ impl Fft {
 
     /// The DFT of `re + i im`, in bit-reversed order (decimation in
     /// frequency).
+    #[target_feature(enable = "avx2")]
     pub(crate) fn forward(&self, re: &mut [f32], im: &mut [f32]) {
         assert!(re.len() == self.n && im.len() == self.n);
         if let Some((wr, wi)) = &self.half {
@@ -166,6 +168,7 @@ impl Fft {
 
     /// n times the inverse DFT of a spectrum in bit-reversed order
     /// (decimation in time), in natural order.
+    #[target_feature(enable = "avx2")]
     pub(crate) fn inverse(&self, re: &mut [f32], im: &mut [f32]) {
         assert!(re.len() == self.n && im.len() == self.n);
         for (r, i) in re.chunks_exact_mut(16).zip(im.chunks_exact_mut(16)) {
@@ -234,6 +237,21 @@ impl Fft {
 mod tests {
     use super::*;
 
+    /// The transforms on a CPU checked for AVX2.
+    #[allow(unsafe_code)]
+    fn forward(fft: &Fft, re: &mut [f32], im: &mut [f32]) {
+        crate::assert_avx2();
+        // SAFETY: assert_avx2 checked that the CPU has AVX2.
+        unsafe { fft.forward(re, im) }
+    }
+
+    #[allow(unsafe_code)]
+    fn inverse(fft: &Fft, re: &mut [f32], im: &mut [f32]) {
+        crate::assert_avx2();
+        // SAFETY: assert_avx2 checked that the CPU has AVX2.
+        unsafe { fft.inverse(re, im) }
+    }
+
     fn bit_reverse(i: usize, bits: u32) -> usize {
         i.reverse_bits() >> (usize::BITS - bits)
     }
@@ -256,7 +274,7 @@ mod tests {
         for n in [64, 128, 256, 512] {
             let (xr, xi) = (signal(n, 1), signal(n, 2));
             let (mut re, mut im) = (xr.clone(), xi.clone());
-            Fft::new(n).forward(&mut re, &mut im);
+            forward(&Fft::new(n), &mut re, &mut im);
             let bits = n.trailing_zeros();
             for k in 0..n {
                 let (mut sr, mut si) = (0.0f64, 0.0f64);
@@ -285,8 +303,8 @@ mod tests {
             let (xr, xi) = (signal(n, 3), signal(n, 4));
             let (mut re, mut im) = (xr.clone(), xi.clone());
             let fft = Fft::new(n);
-            fft.forward(&mut re, &mut im);
-            fft.inverse(&mut re, &mut im);
+            forward(&fft, &mut re, &mut im);
+            inverse(&fft, &mut re, &mut im);
             for t in 0..n {
                 assert!((re[t] / n as f32 - xr[t]).abs() < 1e-5, "n {n} sample {t}");
                 assert!((im[t] / n as f32 - xi[t]).abs() < 1e-5, "n {n} sample {t}");

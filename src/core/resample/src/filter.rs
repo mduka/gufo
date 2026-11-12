@@ -153,6 +153,7 @@ impl Polyphase {
     }
 
     /// `count` output samples from `x`, with zeros outside `x`.
+    #[target_feature(enable = "avx2")]
     pub(crate) fn run(&self, x: &[f32], count: usize) -> Vec<f32> {
         let mut out = Vec::with_capacity(count);
         // Output n reads from input position i = n m / l, at phase rem / l.
@@ -184,6 +185,7 @@ impl Polyphase {
 }
 
 /// `row` against `x[first..]`, with zeros outside `x`.
+#[target_feature(enable = "avx2")]
 fn dot_padded(x: &[f32], first: isize, row: &[f32]) -> f32 {
     if first >= 0 && first as usize + row.len() <= x.len() {
         let first = first as usize;
@@ -199,6 +201,7 @@ fn dot_padded(x: &[f32], first: isize, row: &[f32]) -> f32 {
 }
 
 /// A dot product in LANES independent lanes, which the compiler vectorizes.
+#[target_feature(enable = "avx2")]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut lanes = [0.0f32; LANES];
     let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));

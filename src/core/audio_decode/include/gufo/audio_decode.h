@@ -24,8 +24,8 @@ typedef enum GufoAudioStatus {
   GUFO_AUDIO_NON_FINITE = 9,
   /* stop returned nonzero. */
   GUFO_AUDIO_STOPPED = 10,
-  /* A caller bug (null pointer, unknown formats), a failing sink or a decoder
-     bug. */
+  /* A caller bug (null pointer, unknown formats), a failing sink, a decoder
+     bug, or resampling on a CPU without AVX2. */
   GUFO_AUDIO_INTERNAL = 11,
 } GufoAudioStatus;
 

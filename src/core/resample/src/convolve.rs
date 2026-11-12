@@ -9,6 +9,7 @@ const MIN_SIZE: usize = 1024;
 
 /// `x` with `l - 1` zeros after each sample, filtered by `h`, keeping
 /// `count` samples: output n is filtered sample `factor n + offset`.
+#[target_feature(enable = "avx2")]
 pub(crate) fn convolve(
     x: &[f32],
     l: usize,
@@ -73,6 +74,7 @@ pub(crate) fn convolve(
 
 /// `dst[i]` = sample `start + i` of `x` with `l - 1` zeros after each sample,
 /// and zeros outside `x`.
+#[target_feature(enable = "avx2")]
 fn fill(dst: &mut [f32], x: &[f32], l: usize, start: isize) {
     dst.fill(0.0);
     // Input samples j with start <= j l < start + len.

@@ -16,8 +16,16 @@
 //!   steep filter there, keeping every second sample.
 //!
 //! The plan follows soxr's; the code shares none of it.
+//!
+//! The filters are compiled for AVX2 (x86-64-v3), which this crate requires:
+//! `resample` checks the CPU before it filters. AVX2 changes the order of
+//! no floating-point operation, so the output is the same as without it.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("gufo-resample requires x86-64 with AVX2 (x86-64-v3)");
 
 mod convolve;
 mod fft;
@@ -41,7 +49,9 @@ pub enum Error {
 /// `input` at `rate` Hz resampled to `out_rate` Hz, aligned so that output
 /// sample n is the input at time n / out_rate, with zeros before and after
 /// the input. Like `soxr_oneshot`, it returns `len * out_rate / rate` samples
-/// rounded half up. Equal rates return the input unchanged.
+/// rounded half up. Equal rates return the input unchanged. Panics on a CPU
+/// without AVX2 when there is something to filter.
+#[allow(unsafe_code)]
 pub fn resample(input: &[f32], rate: u32, out_rate: u32) -> Result<Vec<f32>, Error> {
     let (low, high) = (u64::from(rate.min(out_rate)), u64::from(rate.max(out_rate)));
     if low == 0 || high > u64::from(MAX_RATIO) * low {
@@ -56,13 +66,30 @@ pub fn resample(input: &[f32], rate: u32, out_rate: u32) -> Result<Vec<f32>, Err
     if count == 0 {
         return Ok(Vec::new());
     }
+    assert_avx2();
+    // SAFETY: assert_avx2 checked that the CPU has AVX2.
+    Ok(unsafe { run_filters(input, rate, out_rate, count) })
+}
+
+/// Panics unless the CPU has AVX2, which the filters are compiled for.
+fn assert_avx2() {
+    assert!(
+        is_x86_feature_detected!("avx2"),
+        "gufo-resample requires a CPU with AVX2 (x86-64-v3)"
+    );
+}
+
+/// `count` samples of `input` from `rate` to `out_rate`, as `resample`
+/// returns them for different rates.
+#[target_feature(enable = "avx2")]
+fn run_filters(input: &[f32], rate: usize, out_rate: usize, count: usize) -> Vec<f32> {
     let edge = rate.min(out_rate) as f64 / 2.0;
     let pass = PASSBAND_END * edge;
     let g = gcd(rate, out_rate);
     let (l, m) = (out_rate / g, rate / g);
     if l <= 2 && rate * l <= 3 * out_rate {
         let h = lowpass(rate * l, pass, edge, l as f32);
-        return Ok(convolve(input, l, &h, m, h.len() / 2, count));
+        return convolve(input, l, &h, m, h.len() / 2, count);
     }
     if rate <= 3 * out_rate {
         let up = if rate < 2 * out_rate { 2 } else { 1 };
@@ -72,13 +99,13 @@ pub fn resample(input: &[f32], rate: u32, out_rate: u32) -> Result<Vec<f32>, Err
         // the polyphase filter may let that band through.
         let poly = Polyphase::new(fast, out_rate, edge, fast as f64 - edge);
         let steep = convolve(input, up, &h, 1, h.len() / 2, poly.needed(count));
-        return Ok(poly.run(&steep, count));
+        return poly.run(&steep, count);
     }
     let middle = 2 * out_rate;
     let h = lowpass(middle, pass, edge, 1.0);
     let poly = Polyphase::new(rate, middle, edge, middle as f64 - edge);
     let y = poly.run(input, 2 * (count - 1) + h.len() / 2 + 1);
-    Ok(convolve(&y, 1, &h, 2, h.len() / 2, count))
+    convolve(&y, 1, &h, 2, h.len() / 2, count)
 }
 
 #[cfg(test)]

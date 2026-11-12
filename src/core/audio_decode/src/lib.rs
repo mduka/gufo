@@ -145,7 +145,8 @@ pub unsafe extern "C" fn gufo_audio_decode(
 /// Resamples `len` samples of one channel from `from_rate` to `to_rate` and
 /// hands the result to `sink` in one call, with `frames` the output length.
 /// Returns `OutOfBounds` when a rate is 0 or one rate exceeds
-/// `gufo_resample::MAX_RATIO` times the other.
+/// `gufo_resample::MAX_RATIO` times the other, and `Internal` when it has to
+/// filter on a CPU without AVX2.
 ///
 /// # Safety
 /// `samples` points to `len` readable floats, or `len` is 0. `sink` may be
