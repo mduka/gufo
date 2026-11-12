@@ -2,40 +2,47 @@
 //! arrays. The forward transform leaves the spectrum in bit-reversed order
 //! and the inverse takes it in that order, which is all a convolution needs,
 //! so neither transform reorders. Radix-4 stages, with one radix-2 stage when
-//! log2(n) is odd, work on fixed blocks of four lanes, which the compiler
-//! turns into packed SIMD instructions. The transforms are compiled for AVX2,
-//! so code without it calls them only after checking the CPU.
+//! log2(n) is odd, work on fixed blocks of lanes, which the compiler turns
+//! into packed SIMD instructions: eight, the width of AVX2, where a stage's
+//! butterflies are at least eight values apart, and four in the last two
+//! stages. The transforms are compiled for AVX2, so code without it calls
+//! them only after checking the CPU.
 
 use std::f64::consts::PI;
 
-const W: usize = 4;
-type V = [f32; W];
+/// Lanes of the radix-2 stage and the radix-4 stages with q >= W.
+const W: usize = 8;
+/// Lanes of the q = 4 and q = 1 stages.
+type V = [f32; 4];
 
 #[inline(always)]
-fn ld(s: &[f32], j: usize) -> V {
-    let mut v = [0.0; W];
-    v.copy_from_slice(&s[j..j + W]);
+fn ld<const N: usize>(s: &[f32], j: usize) -> [f32; N] {
+    let mut v = [0.0; N];
+    v.copy_from_slice(&s[j..j + N]);
     v
 }
 
 #[inline(always)]
-fn st(s: &mut [f32], j: usize, v: V) {
-    s[j..j + W].copy_from_slice(&v);
+fn st<const N: usize>(s: &mut [f32], j: usize, v: [f32; N]) {
+    s[j..j + N].copy_from_slice(&v);
 }
 
 #[inline(always)]
-fn add(a: V, b: V) -> V {
+fn add<const N: usize>(a: [f32; N], b: [f32; N]) -> [f32; N] {
     std::array::from_fn(|l| a[l] + b[l])
 }
 
 #[inline(always)]
-fn sub(a: V, b: V) -> V {
+fn sub<const N: usize>(a: [f32; N], b: [f32; N]) -> [f32; N] {
     std::array::from_fn(|l| a[l] - b[l])
 }
 
+/// Real and imaginary parts.
+type Pair<const N: usize> = ([f32; N], [f32; N]);
+
 /// (a + ib)(c + id), lane by lane.
 #[inline(always)]
-fn cmul(ar: V, ai: V, cr: V, ci: V) -> (V, V) {
+fn cmul<const N: usize>(ar: [f32; N], ai: [f32; N], cr: [f32; N], ci: [f32; N]) -> Pair<N> {
     (
         std::array::from_fn(|l| ar[l] * cr[l] - ai[l] * ci[l]),
         std::array::from_fn(|l| ar[l] * ci[l] + ai[l] * cr[l]),
@@ -44,7 +51,7 @@ fn cmul(ar: V, ai: V, cr: V, ci: V) -> (V, V) {
 
 /// (a + ib) times the conjugate of (c + id), lane by lane.
 #[inline(always)]
-fn cmulc(ar: V, ai: V, cr: V, ci: V) -> (V, V) {
+fn cmulc<const N: usize>(ar: [f32; N], ai: [f32; N], cr: [f32; N], ci: [f32; N]) -> Pair<N> {
     (
         std::array::from_fn(|l| ar[l] * cr[l] + ai[l] * ci[l]),
         std::array::from_fn(|l| ai[l] * cr[l] - ar[l] * ci[l]),
@@ -70,6 +77,59 @@ struct Radix4 {
     w: [Vec<f32>; 6],
 }
 
+/// The forward butterflies of one radix-4 stage, N lanes at a time.
+#[inline(always)]
+fn dif_stage<const N: usize>(re: &mut [f32], im: &mut [f32], stage: &Radix4) {
+    let q = stage.q;
+    let [w1r, w1i, w2r, w2i, w3r, w3i] = &stage.w;
+    for (re, im) in re.chunks_exact_mut(4 * q).zip(im.chunks_exact_mut(4 * q)) {
+        for j in (0..q).step_by(N) {
+            let (ar, ai, br, bi) = (ld::<N>(re, j), ld(im, j), ld(re, j + q), ld(im, j + q));
+            let (cr, ci) = (ld(re, j + 2 * q), ld(im, j + 2 * q));
+            let (dr, di) = (ld(re, j + 3 * q), ld(im, j + 3 * q));
+            let (t0r, t0i, t1r, t1i) = (add(ar, cr), add(ai, ci), sub(ar, cr), sub(ai, ci));
+            // t3 = (b - d) times -i.
+            let (t2r, t2i, t3r, t3i) = (add(br, dr), add(bi, di), sub(bi, di), sub(dr, br));
+            st(re, j, add(t0r, t2r));
+            st(im, j, add(t0i, t2i));
+            let (pr, pi) = cmul(sub(t0r, t2r), sub(t0i, t2i), ld(w2r, j), ld(w2i, j));
+            st(re, j + q, pr);
+            st(im, j + q, pi);
+            let (pr, pi) = cmul(add(t1r, t3r), add(t1i, t3i), ld(w1r, j), ld(w1i, j));
+            st(re, j + 2 * q, pr);
+            st(im, j + 2 * q, pi);
+            let (pr, pi) = cmul(sub(t1r, t3r), sub(t1i, t3i), ld(w3r, j), ld(w3i, j));
+            st(re, j + 3 * q, pr);
+            st(im, j + 3 * q, pi);
+        }
+    }
+}
+
+/// The inverse butterflies of one radix-4 stage, N lanes at a time.
+#[inline(always)]
+fn dit_stage<const N: usize>(re: &mut [f32], im: &mut [f32], stage: &Radix4) {
+    let q = stage.q;
+    let [w1r, w1i, w2r, w2i, w3r, w3i] = &stage.w;
+    for (re, im) in re.chunks_exact_mut(4 * q).zip(im.chunks_exact_mut(4 * q)) {
+        for j in (0..q).step_by(N) {
+            let (v0r, v0i) = (ld::<N>(re, j), ld(im, j));
+            let (v1r, v1i) = cmulc(ld(re, j + q), ld(im, j + q), ld(w2r, j), ld(w2i, j));
+            let (v2r, v2i) = cmulc(ld(re, j + 2 * q), ld(im, j + 2 * q), ld(w1r, j), ld(w1i, j));
+            let (v3r, v3i) = cmulc(ld(re, j + 3 * q), ld(im, j + 3 * q), ld(w3r, j), ld(w3i, j));
+            let (p0r, p0i, p1r, p1i) = (add(v0r, v1r), add(v0i, v1i), sub(v0r, v1r), sub(v0i, v1i));
+            let (sr, si, er, ei) = (add(v2r, v3r), add(v2i, v3i), sub(v2r, v3r), sub(v2i, v3i));
+            st(re, j, add(p0r, sr));
+            st(im, j, add(p0i, si));
+            st(re, j + 2 * q, sub(p0r, sr));
+            st(im, j + 2 * q, sub(p0i, si));
+            st(re, j + q, sub(p1r, ei));
+            st(im, j + q, add(p1i, er));
+            st(re, j + 3 * q, add(p1r, ei));
+            st(im, j + 3 * q, sub(p1i, er));
+        }
+    }
+}
+
 pub(crate) struct Fft {
     n: usize,
     /// The twiddles of the first, radix-2 stage when log2(n) is odd.
@@ -87,7 +147,7 @@ impl Fft {
         let half = odd.then(|| twiddles(n / 2, n, 1));
         let mut stages = Vec::new();
         let mut q = if odd { n / 8 } else { n / 4 };
-        while q >= W {
+        while q >= 4 {
             let (w1r, w1i) = twiddles(q, 4 * q, 1);
             let (w2r, w2i) = twiddles(q, 4 * q, 2);
             let (w3r, w3i) = twiddles(q, 4 * q, 3);
@@ -110,7 +170,7 @@ impl Fft {
             let (ar, br) = re.split_at_mut(s);
             let (ai, bi) = im.split_at_mut(s);
             for j in (0..s).step_by(W) {
-                let (xr, xi, yr, yi) = (ld(ar, j), ld(ai, j), ld(br, j), ld(bi, j));
+                let (xr, xi, yr, yi) = (ld::<W>(ar, j), ld(ai, j), ld(br, j), ld(bi, j));
                 st(ar, j, add(xr, yr));
                 st(ai, j, add(xi, yi));
                 let (pr, pi) = cmul(sub(xr, yr), sub(xi, yi), ld(wr, j), ld(wi, j));
@@ -119,28 +179,10 @@ impl Fft {
             }
         }
         for stage in &self.stages {
-            let q = stage.q;
-            let [w1r, w1i, w2r, w2i, w3r, w3i] = &stage.w;
-            for (re, im) in re.chunks_exact_mut(4 * q).zip(im.chunks_exact_mut(4 * q)) {
-                for j in (0..q).step_by(W) {
-                    let (ar, ai, br, bi) = (ld(re, j), ld(im, j), ld(re, j + q), ld(im, j + q));
-                    let (cr, ci) = (ld(re, j + 2 * q), ld(im, j + 2 * q));
-                    let (dr, di) = (ld(re, j + 3 * q), ld(im, j + 3 * q));
-                    let (t0r, t0i, t1r, t1i) = (add(ar, cr), add(ai, ci), sub(ar, cr), sub(ai, ci));
-                    // t3 = (b - d) times -i.
-                    let (t2r, t2i, t3r, t3i) = (add(br, dr), add(bi, di), sub(bi, di), sub(dr, br));
-                    st(re, j, add(t0r, t2r));
-                    st(im, j, add(t0i, t2i));
-                    let (pr, pi) = cmul(sub(t0r, t2r), sub(t0i, t2i), ld(w2r, j), ld(w2i, j));
-                    st(re, j + q, pr);
-                    st(im, j + q, pi);
-                    let (pr, pi) = cmul(add(t1r, t3r), add(t1i, t3i), ld(w1r, j), ld(w1i, j));
-                    st(re, j + 2 * q, pr);
-                    st(im, j + 2 * q, pi);
-                    let (pr, pi) = cmul(sub(t1r, t3r), sub(t1i, t3i), ld(w3r, j), ld(w3i, j));
-                    st(re, j + 3 * q, pr);
-                    st(im, j + 3 * q, pi);
-                }
+            if stage.q >= W {
+                dif_stage::<W>(re, im, stage);
+            } else {
+                dif_stage::<4>(re, im, stage);
             }
         }
         // q = 1: the four butterflies of each 16 values, with the four
@@ -158,7 +200,7 @@ impl Fft {
                 (sub(t1r, t3r), sub(t1i, t3i)),
             ];
             for (k, (vr, vi)) in out.into_iter().enumerate() {
-                for l in 0..W {
+                for l in 0..4 {
                     r[4 * l + k] = vr[l];
                     i[4 * l + k] = vi[l];
                 }
@@ -185,36 +227,17 @@ impl Fft {
                 (add(p1r, ei), sub(p1i, er)),
             ];
             for (k, (vr, vi)) in out.into_iter().enumerate() {
-                for l in 0..W {
+                for l in 0..4 {
                     r[4 * l + k] = vr[l];
                     i[4 * l + k] = vi[l];
                 }
             }
         }
         for stage in self.stages.iter().rev() {
-            let q = stage.q;
-            let [w1r, w1i, w2r, w2i, w3r, w3i] = &stage.w;
-            for (re, im) in re.chunks_exact_mut(4 * q).zip(im.chunks_exact_mut(4 * q)) {
-                for j in (0..q).step_by(W) {
-                    let (v0r, v0i) = (ld(re, j), ld(im, j));
-                    let (v1r, v1i) = cmulc(ld(re, j + q), ld(im, j + q), ld(w2r, j), ld(w2i, j));
-                    let (v2r, v2i) =
-                        cmulc(ld(re, j + 2 * q), ld(im, j + 2 * q), ld(w1r, j), ld(w1i, j));
-                    let (v3r, v3i) =
-                        cmulc(ld(re, j + 3 * q), ld(im, j + 3 * q), ld(w3r, j), ld(w3i, j));
-                    let (p0r, p0i, p1r, p1i) =
-                        (add(v0r, v1r), add(v0i, v1i), sub(v0r, v1r), sub(v0i, v1i));
-                    let (sr, si, er, ei) =
-                        (add(v2r, v3r), add(v2i, v3i), sub(v2r, v3r), sub(v2i, v3i));
-                    st(re, j, add(p0r, sr));
-                    st(im, j, add(p0i, si));
-                    st(re, j + 2 * q, sub(p0r, sr));
-                    st(im, j + 2 * q, sub(p0i, si));
-                    st(re, j + q, sub(p1r, ei));
-                    st(im, j + q, add(p1i, er));
-                    st(re, j + 3 * q, add(p1r, ei));
-                    st(im, j + 3 * q, sub(p1i, er));
-                }
+            if stage.q >= W {
+                dit_stage::<W>(re, im, stage);
+            } else {
+                dit_stage::<4>(re, im, stage);
             }
         }
         if let Some((wr, wi)) = &self.half {
@@ -222,7 +245,7 @@ impl Fft {
             let (ar, br) = re.split_at_mut(s);
             let (ai, bi) = im.split_at_mut(s);
             for j in (0..s).step_by(W) {
-                let (xr, xi) = (ld(ar, j), ld(ai, j));
+                let (xr, xi) = (ld::<W>(ar, j), ld(ai, j));
                 let (tr, ti) = cmulc(ld(br, j), ld(bi, j), ld(wr, j), ld(wi, j));
                 st(ar, j, add(xr, tr));
                 st(ai, j, add(xi, ti));
